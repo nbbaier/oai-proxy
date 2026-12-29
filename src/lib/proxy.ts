@@ -1,5 +1,5 @@
 import type { Context } from "hono";
-import type { OpenAIResponse, OpenAIUsage } from "../types";
+import type { ModelTier, OpenAIResponse, OpenAIUsage } from "../types";
 import { getConfig } from "./config";
 import {
 	addRequestHistory,
@@ -8,8 +8,42 @@ import {
 	incrementTokens,
 } from "./database";
 import { getModelTier } from "./models";
+import { extractStreamUsage } from "./stream-usage";
 
 const OPENAI_API_BASE = "https://api.openai.com";
+
+async function recordStreamUsage(
+	meterStream: ReadableStream<Uint8Array>,
+	model: string,
+	tier: ModelTier,
+	path: string,
+	status: number,
+): Promise<void> {
+	try {
+		const usage = await extractStreamUsage(meterStream);
+		if (!usage || usage.total_tokens <= 0) {
+			return;
+		}
+
+		incrementTokens(tier, usage.total_tokens);
+		addRequestHistory({
+			timestamp: new Date().toISOString(),
+			model,
+			prompt_tokens: usage.prompt_tokens,
+			completion_tokens: usage.completion_tokens,
+			total_tokens: usage.total_tokens,
+			request_path: path,
+			status,
+			tier,
+		});
+
+		console.log(
+			`Streaming request tracked: ${model} (${tier} tier) - ${usage.total_tokens} tokens used`,
+		);
+	} catch (error) {
+		console.error("Failed to track streaming usage:", error);
+	}
+}
 
 /**
  * Handle proxy request to OpenAI API
@@ -92,6 +126,16 @@ export async function proxyRequest(c: Context): Promise<Response> {
 	// Check if this is a streaming request
 	const isStreaming = requestBody.stream === true;
 
+	// Ask OpenAI to include usage in the final SSE chunk. stream_options is a
+	// chat/completions parameter; injecting it elsewhere returns 400 upstream.
+	if (
+		isStreaming &&
+		path === "/v1/chat/completions" &&
+		!requestBody.stream_options
+	) {
+		requestBody = { ...requestBody, stream_options: { include_usage: true } };
+	}
+
 	// Forward the request to OpenAI
 	try {
 		const openaiResponse = await fetch(`${OPENAI_API_BASE}${path}`, {
@@ -107,22 +151,35 @@ export async function proxyRequest(c: Context): Promise<Response> {
 			body: JSON.stringify(requestBody),
 		});
 
-		// Handle streaming responses differently
+		// Handle streaming responses: pass one tee branch to the client and
+		// read the other to extract usage, without buffering the whole stream
 		if (isStreaming) {
-			console.log(
-				`Streaming request: ${model} (${tier} tier) - token tracking not available for streaming`,
-			);
+			const headers = {
+				"Content-Type":
+					openaiResponse.headers.get("Content-Type") || "text/event-stream",
+				"Cache-Control": "no-cache",
+				Connection: "keep-alive",
+				"Access-Control-Allow-Origin": "*",
+			};
 
-			// Pass through the streaming response as-is
+			if (openaiResponse.body) {
+				const [clientStream, meterStream] = openaiResponse.body.tee();
+				void recordStreamUsage(
+					meterStream,
+					model,
+					tier,
+					path,
+					openaiResponse.status,
+				);
+				return new Response(clientStream, {
+					status: openaiResponse.status,
+					headers,
+				});
+			}
+
 			return new Response(openaiResponse.body, {
 				status: openaiResponse.status,
-				headers: {
-					"Content-Type":
-						openaiResponse.headers.get("Content-Type") || "text/event-stream",
-					"Cache-Control": "no-cache",
-					Connection: "keep-alive",
-					"Access-Control-Allow-Origin": "*",
-				},
+				headers,
 			});
 		}
 

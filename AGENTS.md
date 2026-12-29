@@ -10,7 +10,7 @@ Use Bun for everything, `dashboard/` included. Scripts are in `package.json` and
 
 - **UTC everywhere.** The daily reset is 00:00 UTC to match OpenAI; every date computation uses UTC.
 - **Block, never bill.** Over the limit → 429. Unknown models count as `premium`, the stricter tier.
-- **Streaming is untracked.** Streaming responses pass through uncounted. `POST /api/reconcile` (needs `OPENAI_ADMIN_KEY`) backfills from OpenAI's usage API and only ever adds tokens.
+- **Streaming is counted in passing.** The proxy injects `stream_options: { include_usage: true }` on `/v1/chat/completions`, parses the SSE stream without buffering it, and records usage when the stream ends — even if the client disconnects mid-stream. Streams that finish without a usage chunk stay uncounted until `POST /api/reconcile` (needs `OPENAI_ADMIN_KEY`) backfills from OpenAI's usage API, which only ever adds tokens.
 
 ## Where to look
 

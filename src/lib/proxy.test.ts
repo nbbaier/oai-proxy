@@ -60,6 +60,32 @@ function chatRequest(model: string, extra: Record<string, unknown> = {}) {
 	});
 }
 
+async function waitFor(condition: () => boolean, timeoutMs = 1000) {
+	const deadline = Date.now() + timeoutMs;
+	while (!condition()) {
+		if (Date.now() > deadline) {
+			throw new Error("condition not met within timeout");
+		}
+		await Bun.sleep(10);
+	}
+}
+
+function sseResponse(sse: string): Response {
+	return new Response(sse, {
+		status: 200,
+		headers: { "Content-Type": "text/event-stream" },
+	});
+}
+
+const STREAM_SSE = [
+	'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hi"}}]}',
+	"",
+	'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}',
+	"",
+	"data: [DONE]",
+	"",
+].join("\n");
+
 describe("proxyRequest", () => {
 	beforeEach(() => {
 		initDatabase(":memory:");
@@ -154,27 +180,65 @@ describe("proxyRequest", () => {
 		expect(getUsageRecord("premium")?.tokens_used).toBe(150);
 	});
 
-	test("passes streaming responses through uncounted", async () => {
-		const sse = [
-			'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hi"}}]}',
-			"",
-			'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}',
-			"",
-			"data: [DONE]",
-			"",
-		].join("\n");
-		stubFetch(
-			new Response(sse, {
-				status: 200,
-				headers: { "Content-Type": "text/event-stream" },
-			}),
-		);
+	test("counts streaming usage without altering the client stream", async () => {
+		stubFetch(sseResponse(STREAM_SSE));
 
 		const res = await chatRequest("gpt-4o", { stream: true });
 
 		expect(res.status).toBe(200);
 		expect(res.headers.get("Content-Type")).toContain("text/event-stream");
-		expect(await res.text()).toBe(sse);
+		expect(await res.text()).toBe(STREAM_SSE);
+
+		const forwarded = JSON.parse(upstreamCalls[0]?.init.body as string) as {
+			stream_options?: { include_usage?: boolean };
+		};
+		expect(forwarded.stream_options).toEqual({ include_usage: true });
+
+		await waitFor(() => getUsageRecord("premium")?.tokens_used === 15);
+		expect(getUsageRecord("mini")?.tokens_used).toBe(0);
+	});
+
+	test("preserves client-provided stream_options", async () => {
+		stubFetch(sseResponse("data: [DONE]\n\n"));
+
+		await chatRequest("gpt-4o", {
+			stream: true,
+			stream_options: { include_usage: false },
+		});
+
+		const forwarded = JSON.parse(upstreamCalls[0]?.init.body as string) as {
+			stream_options?: { include_usage?: boolean };
+		};
+		expect(forwarded.stream_options).toEqual({ include_usage: false });
+	});
+
+	test("does not inject stream_options outside chat completions", async () => {
+		stubFetch(sseResponse("data: [DONE]\n\n"));
+
+		await app.request("/v1/completions", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ model: "gpt-4o", stream: true, prompt: "hi" }),
+		});
+
+		const forwarded = JSON.parse(upstreamCalls[0]?.init.body as string) as {
+			stream_options?: unknown;
+		};
+		expect(forwarded.stream_options).toBeUndefined();
+	});
+
+	test("leaves usage uncounted when a stream ends without a usage chunk", async () => {
+		stubFetch(
+			sseResponse(
+				'data: {"id":"chatcmpl-test","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\ndata: [DONE]\n\n',
+			),
+		);
+
+		const res = await chatRequest("gpt-4o", { stream: true });
+
+		expect(res.status).toBe(200);
+		expect(await res.text()).toContain("[DONE]");
+		await Bun.sleep(50);
 		expect(getUsageRecord("premium")?.tokens_used).toBe(0);
 	});
 
