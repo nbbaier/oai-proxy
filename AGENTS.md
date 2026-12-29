@@ -4,7 +4,7 @@ OpenAI API proxy (Bun + Hono + `bun:sqlite`) that counts tokens per model tier a
 
 ## Commands
 
-Use Bun for everything, `dashboard/` included. Scripts are in `package.json` and `dashboard/package.json`. Lint and format with `bunx @biomejs/biome check --write`. No tests exist yet.
+Use Bun for everything, `dashboard/` included. Scripts are in `package.json` and `dashboard/package.json`. Lint and format with `bunx @biomejs/biome check --write`. Run tests with `bun test`.
 
 ## Invariants
 
